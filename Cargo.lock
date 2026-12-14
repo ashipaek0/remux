@@ -7142,6 +7142,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "remux-mcp"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "httpmock",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "strum",
+ "thiserror 2.0.18",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "urlencoding",
+]
+
+[[package]]
 name = "remux-sdks"
 version = "0.0.0"
 dependencies = [
