@@ -1,7 +1,7 @@
 //! `remux-mcp`: an MCP server (stdio) for administering a Remux server.
 //!
 //! Configure with `REMUX_URL`, `REMUX_API_KEY` and `REMUX_MCP_MODE`
-//! (`readonly` default, `standard`, `full`).
+//! (`standard` default, `readonly`, `full`).
 
 mod guard;
 mod server;
@@ -21,7 +21,7 @@ struct Args {
     #[arg(long, env = "REMUX_API_KEY", hide_env_values = true)]
     api_key: String,
     /// Access mode: readonly, standard or full
-    #[arg(long, env = "REMUX_MCP_MODE", default_value = "readonly")]
+    #[arg(long, env = "REMUX_MCP_MODE", default_value = "standard")]
     mode: Mode,
 }
 
