@@ -9,7 +9,7 @@ mod tools;
 
 use clap::Parser;
 use guard::Mode;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use rmcp::ServiceExt;
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -36,40 +36,11 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(mode = %args.mode, "remux-mcp starting");
     let server = server::Server::new(&args.url, args.api_key, args.mode);
 
-    let mut lines = BufReader::new(tokio::io::stdin()).lines();
-    let mut out = tokio::io::stdout();
-    while let Some(line) = lines
-        .next_line()
-        .await?
-    {
-        if line
-            .trim()
-            .is_empty()
-        {
-            continue;
-        }
-        let reply = match serde_json::from_str(&line) {
-            Ok(msg) => {
-                server
-                    .handle(msg)
-                    .await
-            }
-            Err(e) => Some(serde_json::json!({
-                "jsonrpc": "2.0", "id": null,
-                "error": {"code": -32700, "message": format!("parse error: {e}")}
-            })),
-        };
-        if let Some(r) = reply {
-            out.write_all(
-                r.to_string()
-                    .as_bytes(),
-            )
-            .await?;
-            out.write_all(b"\n")
-                .await?;
-            out.flush()
-                .await?;
-        }
-    }
+    let service = server
+        .serve(rmcp::transport::stdio())
+        .await?;
+    service
+        .waiting()
+        .await?;
     Ok(())
 }

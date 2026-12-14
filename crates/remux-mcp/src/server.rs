@@ -1,10 +1,17 @@
-//! Minimal MCP (JSON-RPC 2.0 over newline-delimited stdio) server.
+//! MCP server: the tool table and safety guard, exposed through `rmcp`.
 
 use crate::guard::{self, Mode, Safety};
 use crate::tools::{self, Method, ToolSpec};
-use serde_json::{Map, Value, json};
+use rmcp::ErrorData as McpError;
+use rmcp::RoleServer;
+use rmcp::ServerHandler;
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock,
+    ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+};
+use rmcp::service::RequestContext;
+use serde_json::{Value, json};
 
-const PROTOCOL_VERSION: &str = "2025-06-18";
 const MAX_OUTPUT: usize = 100_000;
 const RAW_TOOL: &str = "remux_api_request";
 
@@ -27,47 +34,8 @@ impl Server {
         }
     }
 
-    /// Handle one JSON-RPC message. Returns `None` for notifications.
-    pub async fn handle(&self, msg: Value) -> Option<Value> {
-        let id = msg
-            .get("id")
-            .cloned();
-        let method = msg
-            .get("method")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let params = msg
-            .get("params")
-            .cloned()
-            .unwrap_or(Value::Null);
-        let id = match id {
-            Some(id) => id,
-            None => return None, // notification
-        };
-        let result = match method {
-            "initialize" => Ok(json!({
-                "protocolVersion": PROTOCOL_VERSION,
-                "capabilities": {"tools": {}},
-                "serverInfo": {"name": "remux-mcp", "version": env!("CARGO_PKG_VERSION")},
-                "instructions": format!("Administers a Remux server. Current mode: {}. Destructive tools need mode=full and confirm=true.", self.mode),
-            })),
-            "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({"tools": self.list_tools()})),
-            "tools/call" => Ok(self
-                .call_tool(&params)
-                .await),
-            other => Err((-32601, format!("method not found: {other}"))),
-        };
-        Some(match result {
-            Ok(r) => json!({"jsonrpc": "2.0", "id": id, "result": r}),
-            Err((code, message)) => {
-                json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
-            }
-        })
-    }
-
     /// Only tools the current mode allows are advertised.
-    fn list_tools(&self) -> Vec<Value> {
+    pub fn list_tools(&self) -> Vec<Value> {
         let mut out: Vec<Value> = tools::all()
             .into_iter()
             .filter(|t| self.mode >= guard::required_mode(t.safety, t.secret))
@@ -92,26 +60,6 @@ impl Server {
             }));
         }
         out
-    }
-
-    async fn call_tool(&self, params: &Value) -> Value {
-        let name = params
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let empty = Value::Object(Map::new());
-        let args = params
-            .get("arguments")
-            .unwrap_or(&empty);
-        match self
-            .run(name, args)
-            .await
-        {
-            Ok(text) => json!({"content": [{"type": "text", "text": text}]}),
-            Err(e) => {
-                json!({"isError": true, "content": [{"type": "text", "text": e}]})
-            }
-        }
     }
 
     async fn run(&self, name: &str, args: &Value) -> Result<String, String> {
@@ -248,6 +196,56 @@ impl Server {
     }
 }
 
+impl ServerHandler for Server {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(rmcp::model::Implementation::new(
+                "remux-mcp",
+                env!("CARGO_PKG_VERSION"),
+            ))
+            .with_instructions(format!(
+                "Administers a Remux server. Current mode: {}. Destructive tools need mode=full and confirm=true.",
+                self.mode
+            ))
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, McpError> {
+        let tools = self
+            .list_tools()
+            .into_iter()
+            .map(|v| {
+                serde_json::from_value::<Tool>(v)
+                    .map_err(|e| McpError::internal_error(e.to_string(), None))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ListToolsResult::with_all_items(tools))
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
+        let args = Value::Object(
+            request
+                .arguments
+                .unwrap_or_default(),
+        );
+        Ok(match self
+            .run(&request.name, &args)
+            .await
+        {
+            Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(e)]),
+        }
+        .into())
+    }
+}
+
 fn describe(t: &ToolSpec) -> String {
     let tag = match (t.safety, t.secret) {
         (Safety::Destructive, _) => "[DESTRUCTIVE: needs confirm=true] ",
@@ -316,10 +314,15 @@ mod tests {
     }
 
     async fn call(s: &Server, name: &str, args: Value) -> Value {
-        s.handle(json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}}))
+        match s
+            .run(name, &args)
             .await
-            .unwrap()["result"]
-            .clone()
+        {
+            Ok(text) => json!({"content": [{"type": "text", "text": text}]}),
+            Err(e) => {
+                json!({"isError": true, "content": [{"type": "text", "text": e}]})
+            }
+        }
     }
 
     #[test]
@@ -349,13 +352,8 @@ mod tests {
     #[tokio::test]
     async fn readonly_hides_and_blocks_writes() {
         let s = server("http://127.0.0.1:1", Mode::ReadOnly);
-        let list = s
-            .handle(json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}))
-            .await
-            .unwrap();
-        let names: Vec<_> = list["result"]["tools"]
-            .as_array()
-            .unwrap()
+        let list = s.list_tools();
+        let names: Vec<_> = list
             .iter()
             .map(|t| {
                 t["name"]
@@ -439,15 +437,5 @@ mod tests {
         )
         .await;
         assert_eq!(r["isError"], true);
-    }
-
-    #[tokio::test]
-    async fn notifications_get_no_reply() {
-        let s = server("http://127.0.0.1:1", Mode::ReadOnly);
-        assert!(
-            s.handle(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
-                .await
-                .is_none()
-        );
     }
 }
