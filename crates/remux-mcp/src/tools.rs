@@ -112,10 +112,10 @@ impl ToolSpec {
         if self.body {
             props.insert(
                 "body".into(),
-                json!({"type": "object", "description": "JSON request body (Jellyfin-shaped, PascalCase fields)"}),
+                json!({"type": "object", "description": "JSON request body. Jellyfin endpoints use PascalCase fields; /remux/* endpoints vary, see the tool description. Unknown fields may be silently ignored"}),
             );
         }
-        if self.safety == Safety::Destructive {
+        if self.safety == Safety::Destructive || self.name == "task_run" {
             props.insert(
                 "confirm".into(),
                 json!({"type": "boolean", "description": "Must be true to run this destructive tool"}),
@@ -190,7 +190,7 @@ pub fn all() -> Vec<ToolSpec> {
         // ---- tasks ----
         t("tasks_list", "List scheduled tasks", Read, Get, "/scheduledtasks"),
         t("task_get", "Get one scheduled task", Read, Get, "/scheduledtasks/{task_id}"),
-        t("task_run", "Start a scheduled task now", Write, Post, "/scheduledtasks/running/{task_id}"),
+        t("task_run", "Start a scheduled task now. Purge*/Import tasks delete or overwrite data and need full mode + confirm=true", Write, Post, "/scheduledtasks/running/{task_id}"),
         t("task_stop", "Stop a running scheduled task", Write, Delete, "/scheduledtasks/running/{task_id}"),
         t("task_triggers_set", "Set a task's triggers", Write, Post, "/scheduledtasks/{task_id}/triggers").body(),
         // ---- addons, webhooks, keys ----
@@ -222,9 +222,15 @@ pub fn all() -> Vec<ToolSpec> {
         t("iptv_epg_save", "Create or update an EPG source", Write, Post, "/remux/iptv/epgsources").body(),
         t("iptv_epg_delete", "Delete an EPG source", Destructive, Delete, "/remux/iptv/epgsources").rq(&["id"]),
         t("iptv_channels_list", "List IPTV channels", Read, Get, "/remux/iptv/channels"),
-        t("iptv_channels_bulk", "Bulk edit IPTV channels", Write, Post, "/remux/iptv/channels/bulk").body(),
-        t("iptv_channel_patch", "Patch one IPTV channel", Write, Patch, "/remux/iptv/channels/{id}").body(),
+        t("iptv_channels_bulk", "Set `enabled` on ALL IPTV channels, or only those matching `search`. Overwrites each channel's own enabled flag and cannot be undone. Body: {\"enabled\": bool, \"search\"?: string} (snake_case)", Destructive, Post, "/remux/iptv/channels/bulk").body(),
+        t("iptv_channel_patch", "Patch one IPTV channel. Body fields are snake_case, unlike the GET response: enabled, sort_order, custom_name (\"\" clears), guide_id (\"\" clears). Unknown fields are silently ignored", Write, Patch, "/remux/iptv/channels/{id}").body(),
     ]
+}
+
+/// Scheduled tasks that delete or overwrite library data. Running one is
+/// destructive even though `task_run` itself is a plain write.
+pub fn task_is_destructive(id: &str) -> bool {
+    id.starts_with("Purge") || id.ends_with("Import") || id.starts_with("Import")
 }
 
 pub fn find(name: &str) -> Option<ToolSpec> {
@@ -291,6 +297,14 @@ mod tests {
                 .get("confirm")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn purge_and_import_tasks_are_destructive() {
+        assert!(task_is_destructive("PurgeMedia"));
+        assert!(task_is_destructive("JellyfinImport"));
+        assert!(task_is_destructive("ImportMediaTrackers"));
+        assert!(!task_is_destructive("RefreshPopularity"));
     }
 
     #[test]

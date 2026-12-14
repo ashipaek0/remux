@@ -125,7 +125,16 @@ impl Server {
                 .await;
         }
         let spec = tools::find(name).ok_or_else(|| format!("unknown tool `{name}`"))?;
-        guard::check(spec.name, spec.safety, spec.secret, self.mode, confirmed)
+        let mut safety = spec.safety;
+        if spec.name == "task_run"
+            && args
+                .get("task_id")
+                .and_then(Value::as_str)
+                .is_some_and(tools::task_is_destructive)
+        {
+            safety = Safety::Destructive;
+        }
+        guard::check(spec.name, safety, spec.secret, self.mode, confirmed)
             .map_err(|e| e.to_string())?;
         let (path, body) = build_request(&spec, args)?;
         if spec.name == "api_key_delete"
@@ -359,6 +368,23 @@ mod tests {
         assert!(!names.contains(&RAW_TOOL));
         let r = call(&s, "system_restart", json!({"confirm": true})).await;
         assert_eq!(r["isError"], true);
+    }
+
+    #[tokio::test]
+    async fn purge_tasks_are_refused_in_standard_mode() {
+        // Unreachable URL: the guard must reject before any request is made.
+        let s = server("http://127.0.0.1:1", Mode::Standard);
+        let r = call(
+            &s,
+            "task_run",
+            json!({"task_id": "PurgeMedia", "confirm": true}),
+        )
+        .await;
+        assert_eq!(r["isError"], true);
+        let text = r["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(text.contains("needs REMUX_MCP_MODE=full"), "{text}");
     }
 
     #[tokio::test]
